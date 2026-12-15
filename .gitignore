@@ -1,0 +1,20 @@
+# Never commit personal data or logins
+wa_session/
+wa_direct.sqlite3
+db_config.ini
+db_config*.ini
+app_settings.ini
+activity_log.txt
+*.log
+
+# Build output
+build/
+dist/
+*.spec
+*.exe
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/

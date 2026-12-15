@@ -1,0 +1,18 @@
+# Core
+PySide6
+selenium
+pillow
+pyinstaller
+
+# WhatsApp Direct mode (no Chrome)
+neonize
+segno
+python-magic-bin; sys_platform == "win32"
+
+# Database drivers - install the ones you need
+mysql-connector-python
+pyodbc
+python-tds
+psycopg2-binary
+pg8000
+oracledb
