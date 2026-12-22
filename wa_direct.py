@@ -10,11 +10,12 @@ broken the Chrome engine keeps working exactly as before.
 import io
 import mimetypes
 import os
+import random
 import sys
 import threading
 import time
 
-from wa_core import app_dir, LOGIN_TIMEOUT
+from wa_core import app_dir, LOGIN_TIMEOUT, format_number
 
 SESSION_FILE = "wa_direct.sqlite3"          # login for Direct mode (separate from Chrome's)
 
@@ -131,6 +132,9 @@ class DirectEngine:
         self._run_error = ""
         self._thread = None
         self._told_no_ffmpeg = False
+        self.typing = True           # show "online" + "typing…" before each text message
+        self.on_typing = None        # callback(bool) - dashboard shows "Typing…" on the card
+        self._online = False
 
     # ------------------------------------------------------------ connection
     def alive(self):
@@ -211,7 +215,7 @@ class DirectEngine:
         self.log("WhatsApp connected (Direct mode)!", "success")
         self.account = self._detect_account()
         if self.account:
-            self.log(f"Logged in as +{self.account}", "success")
+            self.log(f"Logged in as {format_number(self.account)}", "success")
         return True
 
     def _detect_account(self):
@@ -341,6 +345,50 @@ class DirectEngine:
         self.quit()                                  # start fresh (login is saved)
         return self.connect()
 
+    def _show_typing(self, jid, text):
+        """Shows "typing…" in the contact's chat for 1–3 s, a bit longer for long
+        messages, like a person writing it. Never stops the message from going."""
+        if not (self.typing and text):
+            return
+        try:
+            from neonize.utils.enum import ChatPresence, ChatPresenceMedia, Presence
+        except Exception:
+            return
+        c = self.client
+        if not self._online:                     # "typing…" only shows while online
+            try:
+                c.send_presence(Presence.AVAILABLE)
+                self._online = True
+            except Exception:
+                return
+        try:
+            c.send_chat_presence(jid, ChatPresence.CHAT_PRESENCE_COMPOSING,
+                                 ChatPresenceMedia.CHAT_PRESENCE_MEDIA_TEXT)
+        except Exception:
+            return
+        if self.on_typing:
+            self.on_typing(True)
+        time.sleep(random.uniform(1.0, 3.0) + min(len(text) / 60.0, 3.0))
+        try:
+            c.send_chat_presence(jid, ChatPresence.CHAT_PRESENCE_PAUSED,
+                                 ChatPresenceMedia.CHAT_PRESENCE_MEDIA_TEXT)
+        except Exception:
+            pass
+        if self.on_typing:
+            self.on_typing(False)
+
+    def go_offline(self):
+        """After a run: show offline again, so your phone keeps getting notifications."""
+        if not self._online or not self.client:
+            self._online = False
+            return
+        try:
+            from neonize.utils.enum import Presence
+            self.client.send_presence(Presence.UNAVAILABLE)
+        except Exception:
+            pass
+        self._online = False
+
     def send(self, number, message, attachments=()):
         if not self.alive() and not self._reconnect():
             return False, "WhatsApp is not connected"
@@ -348,6 +396,7 @@ class DirectEngine:
         if jid is None:
             return False, "number is not on WhatsApp"
         if message:
+            self._show_typing(jid, message)
             try:
                 self.client.send_message(jid, message)
             except Exception as e:
@@ -363,6 +412,7 @@ class DirectEngine:
 
     # ------------------------------------------------------------ shutdown
     def quit(self, timeout=4):
+        self._online = False
         client, self.client = self.client, None
         if not client:
             return

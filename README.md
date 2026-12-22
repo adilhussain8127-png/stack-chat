@@ -4,7 +4,7 @@
 
 Stack Chat is a Windows desktop app for small businesses that need to reach a list of people regularly: the same message and files to everyone, without opening a single chat.
 
-![Version](https://img.shields.io/badge/version-2.1-16a34a) ![Platform](https://img.shields.io/badge/platform-Windows-0078d6) ![Python](https://img.shields.io/badge/python-3-3776ab)
+![Version](https://img.shields.io/badge/version-2.7-16a34a) ![Platform](https://img.shields.io/badge/platform-Windows-0078d6) ![Python](https://img.shields.io/badge/python-3-3776ab)
 
 ---
 
@@ -16,6 +16,10 @@ Stack Chat is a Windows desktop app for small businesses that need to reach a li
 - **Gmail bulk sending** with a Gmail App Password — subject, attachments, 500/day counter and size checks
 - **Contacts from a database** — SQL Server, MySQL, PostgreSQL, Oracle or SQLite, configured inside the app
 - **Secure by default** — saved passwords are encrypted with Windows DPAPI; nothing is stored in plain text
+- **Live sending card** — each contact pops up with their name, number and email, gets a ✓ when delivered, and slides away for the next one
+- **Personalised messages** — put `{name}` in a message or subject and each contact's name from the database goes in its place
+- **Human-like sending** — random gaps between messages, "typing…" shown before each message (Direct mode) and a daily limit
+- **Safe by design** — duplicate numbers are removed so nobody gets the same message twice, and only one copy of the app can run at a time
 - **Live progress** — delivered / failed counters, progress bar, activity log and a Windows notification when a send finishes
 - **Light and dark themes**, country-code handling and quick message templates
 - **Single-file `.exe`** — settings and logins live in `%LOCALAPPDATA%\StackChat`, so the app can sit anywhere

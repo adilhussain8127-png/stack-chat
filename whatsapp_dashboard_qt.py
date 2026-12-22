@@ -14,6 +14,7 @@ Run:     python whatsapp_dashboard_qt.py
 
 import os
 import queue
+import random
 import sys
 import threading
 import time
@@ -36,11 +37,13 @@ except ImportError:
 
 from wa_direct import DirectEngine
 from wa_core import (WhatsAppEngine, SELENIUM_OK, app_dir, migrate_old_data, parse_numbers, format_number,
+                     normalize_number,
                      get_app_setting, set_app_setting, load_db_config,
-                     fetch_numbers_from_db, db_label, set_country_code,
+                     fetch_numbers_from_db, fetch_contact_details, db_label, set_country_code,
                      save_db_config, DB_TYPES, parse_emails, fetch_emails_from_db,
                      GmailSender, gmail_credentials, save_gmail_credentials,
-                     gmail_sent_today, gmail_add_sent, GMAIL_DAILY_LIMIT)
+                     gmail_sent_today, gmail_add_sent, GMAIL_DAILY_LIMIT,
+                     wa_sent_today, wa_add_sent, fill_name, has_name_tag)
 
 # ================================================================ theme
 ACCENTS = dict(PRIMARY="#16A34A", PRIMARY_H="#15803D", BLUE="#2563EB", BLUE_H="#1D4ED8",
@@ -97,6 +100,18 @@ def build_qss(P):
     QLabel#pill[kind="grey"]  {{ background: {P['SOFT']}; color: {P['MUTED']}; }}
     QLabel#badge {{ background: {P['TINT_B']}; color: {P['T_BLUE']}; border-radius: 8px;
                     padding: 2px 10px; font-size: 12px; font-weight: 700; }}
+    QFrame#sendCard {{ background: {P['CARD']}; border: 1px solid {P['BORDER']}; border-radius: 22px; }}
+    QLabel#scAvatar {{ background: {P['TINT_G']}; color: {P['T_GREEN']}; border-radius: 30px;
+                       font-size: 22px; font-weight: 800; }}
+    QLabel#scAvatar[state="ok"]   {{ background: {P['PRIMARY']}; color: white; }}
+    QLabel#scAvatar[state="fail"] {{ background: {P['RED']}; color: white; }}
+    QLabel#scName {{ font-size: 19px; font-weight: 800; }}
+    QLabel#scLine {{ color: {P['MUTED']}; font-size: 13px; }}
+    QLabel#scStep {{ color: {P['MUTED']}; font-size: 11px; font-weight: 800; }}
+    QLabel#scStatus {{ border-radius: 12px; padding: 6px 14px; font-size: 13px; font-weight: 700; }}
+    QLabel#scStatus[kind="amber"] {{ background: {P['TINT_A']}; color: {P['T_AMBER']}; }}
+    QLabel#scStatus[kind="green"] {{ background: {P['TINT_G']}; color: {P['T_GREEN']}; }}
+    QLabel#scStatus[kind="red"]   {{ background: {P['TINT_R']}; color: {P['T_RED']}; }}
     QLabel#toast {{ color: white; border-radius: 12px; padding: 12px 18px; font-size: 13px; font-weight: 600; }}
     QLabel#toast[kind="info"]    {{ background: {P['BLUE']}; }}
     QLabel#toast[kind="success"] {{ background: {P['PRIMARY']}; }}
@@ -184,7 +199,7 @@ TEMPLATES = [
 ]
 
 MEDIA_EXT = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp4", ".3gp", ".mov", ".avi", ".mkv"}
-DRAWER_W = 290
+DRAWER_W = 340
 
 
 def file_icon(path):
@@ -680,6 +695,216 @@ class QrDialog(QDialog):
         super().reject()
 
 
+class SendCard(QWidget):
+    """'Now sending' pop-up: one card per contact that slides in, gets ticked when the
+    message is delivered, then slides away as the next contact's card arrives."""
+
+    W = 380
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.fx = QGraphicsOpacityEffect(self)
+        self.fx.setOpacity(0.0)
+        self.setGraphicsEffect(self.fx)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.frame = QFrame()
+        self.frame.setObjectName("sendCard")
+        outer.addWidget(self.frame)
+        lay = QVBoxLayout(self.frame)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(10)
+        self.step = QLabel("SENDING")
+        self.step.setObjectName("scStep")
+        lay.addWidget(self.step)
+        row = QHBoxLayout()
+        row.setSpacing(14)
+        self.avatar = QLabel("?")
+        self.avatar.setObjectName("scAvatar")
+        self.avatar.setFixedSize(60, 60)
+        self.avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        row.addWidget(self.avatar, 0, Qt.AlignmentFlag.AlignTop)
+        info = QVBoxLayout()
+        info.setSpacing(3)
+        self.name = QLabel()
+        self.name.setObjectName("scName")
+        self.phone = QLabel()
+        self.phone.setObjectName("scLine")
+        self.email = QLabel()
+        self.email.setObjectName("scLine")
+        for w in (self.name, self.phone, self.email):
+            w.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+            info.addWidget(w)
+        row.addLayout(info, 1)
+        lay.addLayout(row)
+        self.status = QLabel()
+        self.status.setObjectName("scStatus")
+        self.status.setWordWrap(True)
+        lay.addWidget(self.status)
+        self.footer = QLabel("")
+        self.footer.setObjectName("scLine")
+        lay.addWidget(self.footer)
+        self.setFixedWidth(self.W)
+        self.hide()
+
+        self._anim = None
+        self._pending = None
+        self._tick = QTimer(self)
+        self._tick.setInterval(1000)
+        self._tick.timeout.connect(self._countdown)
+        self._left = 0
+        self._dots = 0
+        self._busy_timer = QTimer(self)
+        self._busy_timer.setInterval(450)
+        self._busy_timer.timeout.connect(self._animate_dots)
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.dismiss)
+
+    # ---- placement
+    anchor = None      # widget the card sits beside (the database badge)
+
+    def home_pos(self):
+        r = self.parentWidget().rect()
+        self.adjustSize()
+        a = self.anchor
+        if a is not None and a.isVisible():
+            p = a.mapTo(self.parentWidget(), QPoint(a.width(), 0))
+            x = min(p.x() + 16, r.width() - self.width() - 16)
+            y = max(12, min(p.y() - 26, r.height() - self.height() - 16))
+            return QPoint(max(16, x), y)
+        x = (r.width() - self.width()) // 2
+        y = max(90, min((r.height() - self.height()) // 2 - 30, r.height() - self.height() - 150))
+        return QPoint(x, y)
+
+    def reposition(self):
+        if self.isVisible() and (self._anim is None or
+                                 self._anim.state() != QAbstractAnimation.State.Running):
+            self.move(self.home_pos())
+
+    # ---- animation helpers
+    def _run(self, start_pos, end_pos, start_op, end_op, ms, curve, done=None):
+        if self._anim is not None:
+            self._anim.stop()
+        group = QParallelAnimationGroup(self)
+        slide = QPropertyAnimation(self, b"pos")
+        slide.setDuration(ms)
+        slide.setStartValue(start_pos)
+        slide.setEndValue(end_pos)
+        slide.setEasingCurve(curve)
+        fade = QPropertyAnimation(self.fx, b"opacity")
+        fade.setDuration(ms)
+        fade.setStartValue(start_op)
+        fade.setEndValue(end_op)
+        fade.setEasingCurve(curve)
+        group.addAnimation(slide)
+        group.addAnimation(fade)
+        if done:
+            group.finished.connect(done)
+        self._anim = group
+        group.start()
+
+    # ---- public API
+    def show_contact(self, title, phone, email, idx, total, verb):
+        """Bring in the card for the contact that's being sent to now."""
+        self._hide_timer.stop()
+        self._tick.stop()
+        self._pending = (title, phone, email, idx, total, verb)
+        if self.isVisible() and self.fx.opacity() > 0.05:
+            home = self.home_pos()
+            self._run(self.pos(), home - QPoint(70, 0), self.fx.opacity(), 0.0, 200,
+                      QEasingCurve.Type.InCubic, self._enter)
+        else:
+            self._enter(from_below=True)
+
+    def _enter(self, from_below=False):
+        if not self._pending:
+            return
+        title, phone, email, idx, total, verb = self._pending
+        self._pending = None
+        self._fill(title, phone, email, idx, total, verb)
+        self.show()
+        self.raise_()
+        home = self.home_pos()
+        start = home + (QPoint(0, 28) if from_below else QPoint(70, 0))
+        self.move(start)
+        self._run(start, home, 0.0, 1.0, 320, QEasingCurve.Type.OutCubic)
+
+    def _fill(self, title, phone, email, idx, total, verb):
+        self.step.setText(f"{verb.upper()}  ·  {idx} OF {total}")
+        self.name.setText(title)
+        self.phone.setText("Not in your contacts" if phone and title == phone
+                           else (f"📞  {phone}" if phone else "📞  —"))
+        self.email.setText(f"✉  {email}" if email else "✉  No email")
+        words = [w for w in title.replace("+", " ").split() if w[:1].isalpha()]
+        self.avatar.setText(("".join(w[0] for w in words[:2]) or "#").upper())
+        self._set_state("busy", "amber", f"{verb}")
+        self.footer.setText("")
+        self._dots = 0
+        self._busy_timer.start()
+
+    def _set_state(self, avatar_state, kind, text):
+        self.avatar.setProperty("state", avatar_state)
+        repolish(self.avatar)
+        self.status.setProperty("kind", kind)
+        repolish(self.status)
+        self.status.setText(text)
+        self._busy_text = text
+
+    def set_typing(self, on, verb="Sending"):
+        if self.isVisible() and self._busy_timer.isActive():
+            self._busy_text = "Typing" if on else verb
+            self.status.setText(self._busy_text)
+
+    def _animate_dots(self):
+        self._dots = (self._dots + 1) % 4
+        self.status.setText(self._busy_text + "." * self._dots)
+
+    def mark(self, ok, why, done_text, next_in):
+        """Tick (or cross) the current contact, with a small bounce."""
+        self._busy_timer.stop()
+        if ok:
+            self.avatar.setText("✓")
+            self._set_state("ok", "green", "✓  " + done_text)
+        else:
+            self.avatar.setText("✗")
+            self._set_state("fail", "red", "✗  Failed" + (f" — {why}" if why else ""))
+        self.adjustSize()
+        home = self.home_pos()
+        self._run(home - QPoint(0, 6), home, 1.0, 1.0, 260, QEasingCurve.Type.OutBack)
+        self._left = int(next_in)
+        if self._left > 0:
+            self._countdown(first=True)
+            self._tick.start()
+
+    def _countdown(self, first=False):
+        if not first:
+            self._left -= 1
+        if self._left <= 0:
+            self._tick.stop()
+            self.footer.setText("Next contact coming up…")
+        else:
+            self.footer.setText(f"Next contact in {self._left} s")
+
+    def finish(self, text):
+        """End of the run: show the summary briefly, then fade away."""
+        self._busy_timer.stop()
+        self._tick.stop()
+        self._pending = None
+        if not self.isVisible():
+            return
+        self.footer.setText(text)
+        self._hide_timer.start(2200)
+
+    def dismiss(self):
+        if not self.isVisible():
+            return
+        home = self.pos()
+        self._run(home, home + QPoint(0, 22), self.fx.opacity(), 0.0, 260,
+                  QEasingCurve.Type.InCubic, self.hide)
+
+
 class Scrim(QWidget):
     """Dimmed background behind the drawer; clicking it closes the drawer.
     Painted directly (one translucent fill) so fading it is cheap."""
@@ -747,6 +972,7 @@ class Dashboard(QMainWindow):
         self.wa_mode = "direct" if get_app_setting("wa_engine", "chrome") == "direct" else "chrome"
         self.qr_dialog = None
         self.tray = None
+        self.contact_info = {}          # phone/email -> name, phone, email (for the sending card)
         self.engine = self._new_engine()
         self.is_busy = False
         self.busy_mode = None
@@ -766,6 +992,12 @@ class Dashboard(QMainWindow):
             self.delay_value = max(3, min(60, int(get_app_setting("delay", "6"))))
         except ValueError:
             self.delay_value = 6
+        self.random_delay = get_app_setting("random_delay", "yes") == "yes"
+        self.allow_dupes = False          # testing only - never saved, off on every start
+        try:
+            self.daily_cap = max(0, min(1000, int(get_app_setting("daily_cap", "200"))))
+        except ValueError:
+            self.daily_cap = 200
         set_country_code(get_app_setting("country_code", "91"))
         self.db_name = "Database"
         self.db_target = "Database"
@@ -784,6 +1016,8 @@ class Dashboard(QMainWindow):
         self.build_main()
         self.build_drawer()
         self.build_toast()
+        self.send_card = SendCard(self.root)
+        self.send_card.anchor = self.db_chip
 
         self.apply_theme(animated=False)
         self.set_channel(self.channel, initial=True)
@@ -909,10 +1143,14 @@ class Dashboard(QMainWindow):
         body_l.addLayout(r)
         tools = QHBoxLayout()
         tools.setSpacing(6)
-        self.btn_import = button("📂  Import CSV / TXT", "soft", self.load_file)
+        self.btn_import = button("📂", "soft", self.load_file)
+        self.btn_import.setToolTip("Import CSV / TXT")
+        self.btn_type = button("✏️", "soft", lambda: self.toggle_number_box())
+        self.btn_type.setToolTip("Type numbers manually")
         self.btn_clear = button("Clear list", "ghost", lambda: self.recipients.clear())
-        self.btn_db = button("🔄  Reload from DB", "soft", lambda: self.start_db_load())
-        for b in (self.btn_import, self.btn_clear, self.btn_db):
+        self.btn_db = button("🔄", "soft", lambda: self.start_db_load())
+        self.btn_db.setToolTip("Reload from DB")
+        for b in (self.btn_import, self.btn_type, self.btn_clear, self.btn_db):
             tools.addWidget(b)
         self.db_chip = QLabel("🗄  No database")
         self.db_chip.setObjectName("pill")
@@ -925,6 +1163,8 @@ class Dashboard(QMainWindow):
         self.recipients.setFixedHeight(96)
         self.recipients.textChanged.connect(self.update_counts)
         body_l.addWidget(self.recipients)
+        self.recipients.hide()          # hidden until ✏️ opens it; loaded numbers still go in
+        self.rec_hint.hide()
 
         # 2. message
         m = QHBoxLayout()
@@ -939,6 +1179,9 @@ class Dashboard(QMainWindow):
         chips.addWidget(label("Quick templates:", "muted"))
         for text, tpl in TEMPLATES:
             chips.addWidget(button(text, "tpl", lambda _=False, t=tpl: self.insert_template(t)))
+        name_chip = button("👤  {name}", "tpl", lambda: self.insert_template("{name}"))
+        name_chip.setToolTip("Puts each contact's name here when sending (from your database)")
+        chips.addWidget(name_chip)
         chips.addStretch(1)
         body_l.addLayout(chips)
         self.subject = QLineEdit()
@@ -1071,7 +1314,7 @@ class Dashboard(QMainWindow):
         row = QHBoxLayout()
         row.addWidget(label("Delay between messages"))
         row.addStretch(1)
-        self.delay_label = label(f"{self.delay_value} s", "accent")
+        self.delay_label = label(self._delay_text(), "accent")
         row.addWidget(self.delay_label)
         lay.addLayout(row)
         self.slider = QSlider(Qt.Orientation.Horizontal)
@@ -1081,12 +1324,47 @@ class Dashboard(QMainWindow):
         self.slider.valueChanged.connect(self.on_delay)
         lay.addWidget(self.slider)
         lay.addWidget(label("Longer delays look more natural to WhatsApp.", "muted", wrap=True))
+        self.random_toggle = Toggle("🎲  Random delay")
+        self.random_toggle.set_now(self.random_delay)
+        self.random_toggle.toggled.connect(self.on_random_toggle)
+        lay.addWidget(self.random_toggle)
+        lay.addWidget(label("Each gap is different — between half and 1½× the delay — "
+                            "so it doesn't look like a robot.", "muted", wrap=True))
+
+        cap_row = QHBoxLayout()
+        cap_row.addWidget(label("Daily limit (WhatsApp)"))
+        cap_row.addStretch(1)
+        self.cap_label = label(self._cap_text(), "accent")
+        cap_row.addWidget(self.cap_label)
+        lay.addLayout(cap_row)
+        self.cap_slider = QSlider(Qt.Orientation.Horizontal)
+        self.cap_slider.setRange(0, 100)              # × 10 messages; 0 = no limit
+        self.cap_slider.setValue(self.daily_cap // 10)
+        self.cap_slider.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cap_slider.valueChanged.connect(self.on_cap)
+        lay.addWidget(self.cap_slider)
+        self.sent_today_label = label("", "muted", wrap=True)
+        lay.addWidget(self.sent_today_label)
+        self.refresh_sent_today()
 
         self.direct_toggle = Toggle("Direct mode — no Chrome (beta)")
         self.direct_toggle.set_now(self.wa_mode == "direct")
         self.direct_toggle.toggled.connect(self.on_direct_toggle)
         lay.addWidget(self.direct_toggle)
         lay.addWidget(label("Sends without Chrome. Turn off to go back to Chrome.", "muted", wrap=True))
+        self.typing_toggle = Toggle("⌨  Show “typing…” first")
+        self.typing_toggle.set_now(get_app_setting("typing", "yes") == "yes")
+        self.typing_toggle.toggled.connect(self.on_typing_toggle)
+        lay.addWidget(self.typing_toggle)
+        self.typing_hint = label("Contacts see “typing…” for a few seconds before each "
+                                 "message, like a real person (Direct mode).", "muted", wrap=True)
+        lay.addWidget(self.typing_hint)
+        self.dupes_toggle = Toggle("🧪  Allow duplicate numbers (testing)")
+        self.dupes_toggle.set_now(False)
+        self.dupes_toggle.toggled.connect(self.on_dupes_toggle)
+        lay.addWidget(self.dupes_toggle)
+        lay.addWidget(label("A number listed many times gets the message that many times. "
+                            "Turns itself off when Stack Chat is closed.", "muted", wrap=True))
 
         self.bg_toggle = Toggle("Run Chrome in background")
         self.bg_toggle.set_now(self.engine.background)
@@ -1225,6 +1503,8 @@ class Dashboard(QMainWindow):
         if self._drawer_open and (self._drawer_anim is None or
                                   self._drawer_anim.state() != QAbstractAnimation.State.Running):
             self.drawer.move(0, 0)
+        if hasattr(self, "send_card"):
+            self.send_card.reposition()
         if self.toast_lbl.isVisible() or self.toast_lbl.text():
             self.toast_lbl.adjustSize()
             self.toast_lbl.move(r.width() - self.toast_lbl.width() - 28,
@@ -1327,7 +1607,8 @@ class Dashboard(QMainWindow):
             overlay.show()
             overlay.raise_()
         QApplication.instance().setStyleSheet(build_qss(P))
-        for t in (self.direct_toggle, self.bg_toggle, self.auto_toggle):
+        for t in (self.direct_toggle, self.bg_toggle, self.auto_toggle, self.random_toggle,
+                  self.typing_toggle, self.dupes_toggle):
             t.set_colors(P["DISABLED"], P["TEXT"])
         self._set_titlebar_dark(self.dark)
         self.scrim.set_dark(self.dark)
@@ -1394,7 +1675,7 @@ class Dashboard(QMainWindow):
     # ------------------------------------------------------------ small UI helpers
     def parse_recipients(self, text=None):
         text = self.recipients.toPlainText() if text is None else text
-        return parse_emails(text) if self.channel == "gmail" else parse_numbers(text)
+        return parse_emails(text) if self.channel == "gmail" else parse_numbers(text, self.allow_dupes)
 
     def update_counts(self):
         n = len(self.parse_recipients())
@@ -1485,8 +1766,61 @@ class Dashboard(QMainWindow):
     # ------------------------------------------------------------ settings
     def on_delay(self, value):
         self.delay_value = int(value)
-        self.delay_label.setText(f"{self.delay_value} s")
+        self.delay_label.setText(self._delay_text())
         set_app_setting("delay", str(self.delay_value))
+
+    def _delay_range(self):
+        d = self.delay_value
+        return (max(2, round(d * 0.5)), round(d * 1.5)) if self.random_delay else (d, d)
+
+    def _delay_text(self):
+        lo, hi = self._delay_range()
+        return f"{lo}–{hi} s" if lo != hi else f"{lo} s"
+
+    def next_gap(self):
+        """Seconds to wait before the next WhatsApp message."""
+        lo, hi = self._delay_range()
+        return random.randint(lo, hi)
+
+    def on_dupes_toggle(self, on):
+        if self.is_busy:
+            self.dupes_toggle.set_now(not on)
+            self.toast("Please wait — busy right now.", "warn")
+            return
+        self.allow_dupes = bool(on)
+        if on:
+            self.toast("🧪  Duplicates allowed until Stack Chat is closed.",
+                       "warn", 5000)
+            self.post_log("Testing: duplicate numbers allowed (off again on next start).", "warn")
+        else:
+            self.toast("Duplicates are removed again.", "info")
+        self.update_counts()
+        if self.channel != "gmail" and self.db_chip.property("kind") == "green":
+            self.start_db_load()                 # reload so the database's repeats show up
+
+    def on_typing_toggle(self, on):
+        set_app_setting("typing", "yes" if on else "no")
+        if hasattr(self.engine, "typing"):
+            self.engine.typing = bool(on)
+
+    def on_random_toggle(self, on):
+        self.random_delay = bool(on)
+        set_app_setting("random_delay", "yes" if on else "no")
+        self.delay_label.setText(self._delay_text())
+
+    def _cap_text(self):
+        return f"{self.daily_cap} / day" if self.daily_cap else "No limit"
+
+    def on_cap(self, value):
+        self.daily_cap = int(value) * 10
+        self.cap_label.setText(self._cap_text())
+        set_app_setting("daily_cap", str(self.daily_cap))
+        self.refresh_sent_today()
+
+    def refresh_sent_today(self):
+        n = wa_sent_today()
+        left = f" · {max(0, self.daily_cap - n)} left" if self.daily_cap else ""
+        self.sent_today_label.setText(f"Sent today: {n}{left}")
 
     def on_background_toggle(self, on):
         self.engine.background = on
@@ -1593,6 +1927,8 @@ class Dashboard(QMainWindow):
             eng = DirectEngine(self.post_log)
             eng.on_qr = lambda png: self.q.put(("qr", png))
             eng.on_login = lambda: self.q.put(("qr_done",))
+            eng.typing = get_app_setting("typing", "yes") == "yes"
+            eng.on_typing = lambda on: self.q.put(("typing", on))
         else:
             eng = WhatsAppEngine(self.post_log)
         eng.background = get_app_setting("background", "yes") == "yes"
@@ -1605,6 +1941,8 @@ class Dashboard(QMainWindow):
         chrome = self.wa_mode == "chrome"
         for w in (self.bg_toggle, self.btn_show):
             w.setVisible(chrome)
+        for w in (self.typing_toggle, self.typing_hint):
+            w.setVisible(not chrome)
 
     def on_direct_toggle(self, on):
         if self.is_busy:
@@ -1776,7 +2114,7 @@ class Dashboard(QMainWindow):
                              "Click Reload from DB to load contacts")
             return
         self.btn_db.setEnabled(False)
-        self.btn_db.setText("⏳  Loading...")
+        self.btn_db.setText("⏳")
         self.db_name = db_label(cfg)
         self.db_target = self._db_target(cfg)
         self.set_db_chip("amber", self.db_target + " · connecting…")
@@ -1788,14 +2126,18 @@ class Dashboard(QMainWindow):
             if self.channel == "gmail":
                 nums, rows = fetch_emails_from_db(cfg)
             else:
-                nums, rows = fetch_numbers_from_db(cfg)
-            self.q.put(("db", nums, rows, None))
+                nums, rows = fetch_numbers_from_db(cfg, self.allow_dupes)
+            try:
+                details = fetch_contact_details(cfg)
+            except Exception:
+                details = {}
+            self.q.put(("db", nums, rows, None, details))
         except Exception as e:
             self.q.put(("db", [], 0, str(e).splitlines()[0] if str(e) else type(e).__name__))
 
     def on_db_result(self, nums, rows, err):
         self.btn_db.setEnabled(not self.is_busy)
-        self.btn_db.setText("🔄  Reload from DB")
+        self.btn_db.setText("🔄")
         target = getattr(self, "db_target", "Database")
         if err:
             self.set_db_chip("red", target + " · not connected", err)
@@ -1875,11 +2217,13 @@ class Dashboard(QMainWindow):
         if not self._engine_ready():
             self.toast("Selenium is missing. Run: pip install selenium", "error", 6000)
             return
-        numbers = parse_numbers(self.recipients.toPlainText())
+        numbers = parse_numbers(self.recipients.toPlainText(), self.allow_dupes)
         message = self.message.toPlainText().strip()
         if not numbers:
+            self.toggle_number_box(True)
             self.flash(self.recipients)
-            self.toast("Add at least one valid phone number first.", "warn")
+            self.toast("No contacts loaded — click 🔄 to load them from your database, "
+                       "click 📂 to import a CSV / TXT, or type them in the box.", "warn", 6000)
             return
         missing = [p for p in self.attachments if not os.path.exists(p)]
         if missing:
@@ -1889,6 +2233,24 @@ class Dashboard(QMainWindow):
         if not message and not self.attachments:
             self.flash(self.message)
             self.toast("Type a message or attach a file.", "warn")
+            return
+        if self.daily_cap:
+            left = self.daily_cap - wa_sent_today()
+            if left <= 0:
+                QMessageBox.warning(self, "Daily limit reached",
+                                    f"You've sent {self.daily_cap} WhatsApp messages today, your daily "
+                                    "limit. Continue tomorrow, or raise the limit in ☰ → Settings.")
+                return
+            if len(numbers) > left:
+                if QMessageBox.question(
+                        self, "Daily limit",
+                        f"Your daily limit is {self.daily_cap} messages; {left} left today.\n\n"
+                        f"Send to the first {left} now? The other {len(numbers) - left} can be "
+                        "sent tomorrow.") != QMessageBox.StandardButton.Yes:
+                    return
+                numbers = numbers[:left]
+        names = {n: self.contact_info.get(n, {}).get("name", "") for n in numbers}
+        if not self._names_ok(message, names):
             return
         if len(numbers) > 20 and QMessageBox.question(
                 self, "Many recipients",
@@ -1904,7 +2266,7 @@ class Dashboard(QMainWindow):
         self.set_busy(True, "send")
         self.toast(f"🚀  Sending to {len(numbers)} recipient(s)...", "info")
         threading.Thread(target=self.worker_send,
-                         args=(numbers, message, self.delay_value, list(self.attachments)),
+                         args=(numbers, message, names, list(self.attachments)),
                          daemon=True).start()
 
     # ------------------------------------------------------------ Gmail
@@ -1924,6 +2286,10 @@ class Dashboard(QMainWindow):
         self.rec_hint.setText("   one email per line or comma-separated" if is_mail else
                               "   one per line or comma-separated · +91 added automatically")
         self.recipients.setPlaceholderText("name@example.com" if is_mail else "+91 98765 43210")
+        if hasattr(self, "btn_type"):
+            what = "email" if is_mail else "number"
+            self.btn_type.setToolTip(f"Hide the {what} box" if self.recipients.isVisible()
+                                     else f"Type {what}s manually")
         if not initial:
             self.recipients.setPlainText(self._rec_buffers.get(channel, ""))
         self.btn_send.setText("✉   Send emails   (Ctrl + Enter)" if is_mail
@@ -2001,8 +2367,10 @@ class Dashboard(QMainWindow):
         subject = self.subject.text().strip()
         message = self.message.toPlainText().strip()
         if not emails:
+            self.toggle_number_box(True)
             self.flash(self.recipients)
-            self.toast("Add at least one valid email address first.", "warn")
+            self.toast("No email addresses loaded — click 🔄 to load them from your "
+                       "database, click 📂 to import a CSV / TXT, or type them in the box.", "warn", 6000)
             return
         missing = [p for p in self.attachments if not os.path.exists(p)]
         if missing:
@@ -2029,14 +2397,18 @@ class Dashboard(QMainWindow):
                                 f"You've sent {GMAIL_DAILY_LIMIT} emails today, Gmail's daily limit. "
                                 "Try again tomorrow.")
             return
-        if len(emails) > left:
+        trimmed = len(emails) > left
+        if trimmed:
             if QMessageBox.question(
                     self, "Daily limit",
                     f"Gmail allows about {GMAIL_DAILY_LIMIT} emails a day; {left} left today.\n\n"
                     f"Send to the first {left} now?") != QMessageBox.StandardButton.Yes:
                 return
             emails = emails[:left]
-        elif len(emails) > 50 and QMessageBox.question(
+        names = {e: self.contact_info.get(e.lower(), {}).get("name", "") for e in emails}
+        if not self._names_ok(subject + "\n" + message, names):
+            return
+        if not trimmed and len(emails) > 50 and QMessageBox.question(
                 self, "Many recipients",
                 f"You're about to email {len(emails)} people.\n\n"
                 "Mass email to people who don't know you can land in spam or get your "
@@ -2050,10 +2422,11 @@ class Dashboard(QMainWindow):
         self.set_busy(True, "send")
         self.toast(f"✉  Emailing {len(emails)} recipient(s)...", "info")
         threading.Thread(target=self.worker_send_gmail,
-                         args=(user, pw, emails, subject, message, list(self.attachments)),
+                         args=(user, pw, emails, subject, message, list(self.attachments), names),
                          daemon=True).start()
 
-    def worker_send_gmail(self, user, pw, emails, subject, message, attachments):
+    def worker_send_gmail(self, user, pw, emails, subject, message, attachments, names=None):
+        names = names or {}
         sender = GmailSender(user, pw)
         try:
             try:
@@ -2069,12 +2442,15 @@ class Dashboard(QMainWindow):
                     self.q.put(("done", "Stopped"))
                     return
                 self.q.put(("progress", (i - 1) / n))
+                self.q.put(("sending", addr, i, n))
                 t0 = time.time()
                 try:
-                    ok, why = sender.send(addr, subject, message, attachments)
+                    who = names.get(addr, "")
+                    ok, why = sender.send(addr, fill_name(subject, who), fill_name(message, who),
+                                          attachments)
                 except Exception as e:
                     ok, why = False, (str(e).splitlines() or ["error"])[0]
-                self.q.put(("result", ok))
+                self.q.put(("result", ok, why, 2 if i < n else 0))
                 took = time.time() - t0
                 if ok:
                     gmail_add_sent(1)
@@ -2095,7 +2471,7 @@ class Dashboard(QMainWindow):
             sender.close()
             self.q.put(("gmail_status",))
 
-    def worker_send(self, numbers, message, delay, attachments):
+    def worker_send(self, numbers, message, names, attachments):
         try:
             if not self.engine.connect():
                 self.q.put(("connected", False))
@@ -2109,14 +2485,18 @@ class Dashboard(QMainWindow):
                     self.q.put(("done", "Stopped"))
                     return
                 self.q.put(("progress", (i - 1) / n))
+                self.q.put(("sending", num, i, n))
                 t_send = time.time()
                 try:
-                    ok, why = self.engine.send(num, message, attachments)
+                    ok, why = self.engine.send(num, fill_name(message, names.get(num, "")), attachments)
                 except Exception as e:
                     ok, why = False, (str(e).splitlines() or ["error"])[0]
                     if not self.engine.alive():
                         self.q.put(("connected", False))
-                self.q.put(("result", ok))
+                if ok:
+                    wa_add_sent(1)
+                gap = self.next_gap() if i < n else 0
+                self.q.put(("result", ok, why, gap))
                 took = time.time() - t_send
                 if ok:
                     self.post_log(f"✓  Delivered to +{num}  ({took:.1f} s)", "success")
@@ -2124,7 +2504,7 @@ class Dashboard(QMainWindow):
                     self.post_log(f"✗  +{num}: {why}  ({took:.1f} s)", "error")
                 self.q.put(("progress", i / n))
                 if i < n:
-                    for _ in range(int(delay * 10)):
+                    for _ in range(int(gap * 10)):
                         if self.stop_event.is_set():
                             break
                         time.sleep(0.1)
@@ -2132,6 +2512,13 @@ class Dashboard(QMainWindow):
         except Exception as e:
             self.post_log(f"Unexpected error: {e}", "error")
             self.q.put(("done", "Stopped because of an error"))
+        finally:
+            off = getattr(self.engine, "go_offline", None)
+            if off:
+                try:
+                    off()
+                except Exception:
+                    pass
 
     # ------------------------------------------------------------ queue pump
     def process_queue(self):
@@ -2148,6 +2535,8 @@ class Dashboard(QMainWindow):
                     self.refresh_account_card()
                 elif kind == "db":
                     self.on_db_result(item[1], item[2], item[3])
+                    if len(item) > 4 and not item[3]:
+                        self.contact_info = item[4] or {}
                 elif kind == "dbtest":
                     self.on_db_test_result(item[1], item[2], item[3])
                 elif kind == "gmail_status":
@@ -2159,11 +2548,22 @@ class Dashboard(QMainWindow):
                 elif kind == "result":
                     self.stats["sent" if item[1] else "failed"] += 1
                     self.refresh_stats()
+                    self._card_result(item[1], item[2] if len(item) > 2 else "",
+                                      item[3] if len(item) > 3 else None)
+                    if self.channel != "gmail":
+                        self.refresh_sent_today()
+                elif kind == "typing":
+                    self.send_card.set_typing(item[1])
+                elif kind == "sending":
+                    self._card_sending(item[1], item[2], item[3])
                 elif kind == "progress":
                     self.progress.setValue(int(item[1] * 100))
                 elif kind == "done":
                     self._close_qr()
                     was_send = self.busy_mode == "send"
+                    if was_send:
+                        s0 = self.stats
+                        self.send_card.finish(f"{item[1]}  ·  {s0['sent']} delivered, {s0['failed']} failed")
                     self.set_busy(False)
                     s = self.stats
                     if was_send and s["total"]:
@@ -2215,6 +2615,55 @@ class Dashboard(QMainWindow):
         except Exception:
             pass                         # a pop-up is a nice-to-have; never break sending
 
+    # ------------------------------------------------------------ "now sending" card
+    def _card_sending(self, key, idx, total):
+        is_mail = "@" in str(key)
+        rec = self.contact_info.get(str(key).lower() if is_mail else str(key), {})
+        if is_mail:
+            email = str(key)
+            ph = "".join(ch for ch in rec.get("phone", "") if ch.isdigit())
+            phone = format_number(normalize_number(ph)) if len(ph) >= 10 else ""
+        else:
+            phone = format_number(str(key))
+            email = rec.get("email", "")
+        title = rec.get("name") or (email if is_mail else phone)
+        self._card_total = total
+        self._card_idx = idx
+        self.send_card.show_contact(title, phone, email, idx, total,
+                                    "Emailing" if is_mail else "Sending")
+
+    def toggle_number_box(self, show=None):
+        show = (not self.recipients.isVisible()) if show is None else show
+        self.recipients.setVisible(show)
+        self.rec_hint.setVisible(show)
+        what = "emails" if self.channel == "gmail" else "numbers"
+        self.btn_type.setToolTip(f"Hide the {what[:-1]} box" if show else f"Type {what} manually")
+        if show:
+            self.recipients.setFocus()
+
+    def _names_ok(self, text, names):
+        """If the message uses {name} but some contacts have no name, say so first."""
+        if not has_name_tag(text):
+            return True
+        missing = sum(1 for v in names.values() if not v)
+        if not missing:
+            return True
+        if missing == len(names):
+            msg = ("None of these contacts has a name saved, so {name} will be left out "
+                   "(\"Hi {name},\" becomes \"Hi,\").\n\nSend anyway?")
+        else:
+            msg = (f"{missing} of {len(names)} contacts {'has' if missing == 1 else 'have'} "
+                   f"no name saved — for them {{name}} "
+                   "will be left out (\"Hi {name},\" becomes \"Hi,\").\n\nSend anyway?")
+        return QMessageBox.question(self, "Missing names", msg) == QMessageBox.StandardButton.Yes
+
+    def _card_result(self, ok, why, gap=None):
+        is_mail = self.channel == "gmail"
+        more = getattr(self, "_card_idx", 0) < getattr(self, "_card_total", 0)
+        if gap is None:
+            gap = (2 if is_mail else self.delay_value) if more else 0
+        self.send_card.mark(ok, why, "Email sent" if is_mail else "Delivered", gap)
+
     def _bring_to_front(self):
         self.showNormal() if self.isMinimized() else None
         self.raise_()
@@ -2235,7 +2684,7 @@ class Dashboard(QMainWindow):
 
 
 APP_NAME = "Stack Chat"
-APP_VERSION = "2.1"
+APP_VERSION = "2.7"
 TAGLINE = "Built on Earth by a human called Adil Hussain"
 ICON_FILE = "stack_chat.ico"
 
@@ -2265,7 +2714,42 @@ def register_windows_identity(icon):
         pass                              # cosmetic only
 
 
+_INSTANCE_LOCK = None
+
+
+def already_running():
+    """True if another Stack Chat is open on this PC. Two copies would fight over the
+    WhatsApp login and could message everyone twice, so only one may run. The open
+    window is brought to the front instead."""
+    global _INSTANCE_LOCK
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        u32 = ctypes.windll.user32
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        _INSTANCE_LOCK = k32.CreateMutexW(None, False, "Local\\StackChat.SingleInstance")
+        if ctypes.get_last_error() != 183:     # ERROR_ALREADY_EXISTS
+            return False
+        u32.FindWindowW.restype = ctypes.c_void_p
+        hwnd = u32.FindWindowW(None, APP_NAME)
+        if hwnd:
+            u32.ShowWindow(ctypes.c_void_p(hwnd), 9)          # SW_RESTORE
+            u32.SetForegroundWindow(ctypes.c_void_p(hwnd))
+        else:
+            u32.MessageBoxW(None,
+                            "Stack Chat is already running.\n\nIf you can't see it, it may still be "
+                            "closing — wait a few seconds and open it again, or end StackChat.exe "
+                            "in Task Manager.", APP_NAME, 0x40)
+        return True
+    except Exception:
+        return False                            # never block the app because of the check
+
+
 def main():
+    if already_running():
+        sys.exit(0)
     if os.name == "nt":   # own taskbar identity, so Windows shows our logo instead of Python's
         try:
             import ctypes

@@ -131,14 +131,15 @@ def format_number(digits):
     return "+" + digits
 
 
-def parse_numbers(text):
+def parse_numbers(text, keep_dupes=False):
+    """Valid numbers from free text. Repeats are dropped unless keep_dupes (testing)."""
     tokens = re.split(r"[,\n;\t]+", text)
     nums = []
     for t in tokens:
         d = "".join(ch for ch in t if ch.isdigit())
         if len(d) >= 10:
             n = normalize_number(d)
-            if n not in nums:
+            if keep_dupes or n not in nums:
                 nums.append(n)
     return nums
 
@@ -202,6 +203,43 @@ def gmail_sent_today():
 def gmail_add_sent(n=1):
     key = "gmail_count_" + time.strftime("%Y%m%d")
     set_app_setting(key, str(gmail_sent_today() + n))
+
+
+def wa_sent_today():
+    return int(get_app_setting("wa_count_" + time.strftime("%Y%m%d"), "0") or 0)
+
+
+def wa_add_sent(n=1):
+    key = "wa_count_" + time.strftime("%Y%m%d")
+    set_app_setting(key, str(wa_sent_today() + n))
+
+
+def nice_name(name):
+    """'GOLU' -> 'Golu', 'adil hussain' -> 'Adil Hussain'; mixed case is kept as typed."""
+    name = (name or "").strip()
+    if name and (name.isupper() or name.islower()):
+        name = " ".join(w[:1].upper() + w[1:].lower() for w in name.split())
+    return name
+
+
+_NAME_TAG = re.compile(r"\{\s*name\s*\}", re.IGNORECASE)
+
+
+def has_name_tag(text):
+    return bool(_NAME_TAG.search(text or ""))
+
+
+def fill_name(text, name):
+    """Puts the contact's name where {name} is. With no name the tag is dropped
+    neatly: 'Hi {name}, ...' becomes 'Hi, ...'."""
+    if not text or not has_name_tag(text):
+        return text
+    name = nice_name(name)
+    if name:
+        return _NAME_TAG.sub(name, text)
+    out = re.sub(r"[ \t]*" + _NAME_TAG.pattern, "", text, flags=re.IGNORECASE)
+    out = re.sub(r"^[ \t]*[,;:][ \t]*", "", out, flags=re.MULTILINE)
+    return out
 
 
 def gmail_credentials():
@@ -604,7 +642,7 @@ def fetch_emails_from_db(cfg):
     return parse_emails(text), len(rows)
 
 
-def fetch_numbers_from_db(cfg):
+def fetch_numbers_from_db(cfg, keep_dupes=False):
     """Runs the query on the configured database and returns (numbers, rows_read)."""
     kind = db_type(cfg)
     query = build_db_query(cfg, kind)
@@ -617,10 +655,58 @@ def fetch_numbers_from_db(cfg):
     finally:
         conn.close()
     text = "\n".join(str(r[0]) for r in rows if r and r[0] is not None)
-    return parse_numbers(text), len(rows)
+    return parse_numbers(text, keep_dupes), len(rows)
 
 
 fetch_numbers_from_mysql = fetch_numbers_from_db     # old name, kept for compatibility
+
+
+def fetch_contact_details(cfg):
+    """Name / phone / email for every contact, used by the "now sending" card.
+    Returns {key: {"name", "phone", "email"}} keyed by normalised phone digits and by
+    lower-case email. Columns that don't exist are skipped; never raises."""
+    kind = db_type(cfg)
+    table = _ident(cfg.get("table", "contacts") or "contacts", kind)
+    cols = {"name": cfg.get("name_column", "name") or "name",
+            "phone": cfg.get("phone_column", "phone") or "phone",
+            "email": cfg.get("email_column", "email") or "email"}
+    where = cfg.get("where", "").strip()
+    tries = (("name", "phone", "email"), ("name", "phone"), ("name", "email"), ("phone", "email"))
+    try:
+        conn = _connect_db(cfg, kind)
+    except Exception:
+        return {}
+    details = {}
+    try:
+        for want in tries:
+            q = (f"SELECT {', '.join(_ident(cols[w], kind) for w in want)} FROM {table}"
+                 + (f" WHERE {where}" if where else ""))
+            try:
+                cur = conn.cursor()
+                cur.execute(q)
+                rows = cur.fetchall()
+                cur.close()
+            except Exception:
+                try:
+                    conn.rollback()          # PostgreSQL needs this after a failed query
+                except Exception:
+                    pass
+                continue
+            for r in rows:
+                rec = {k: (str(v).strip() if v is not None else "") for k, v in zip(want, r)}
+                rec.setdefault("name", ""); rec.setdefault("phone", ""); rec.setdefault("email", "")
+                digits = "".join(ch for ch in rec["phone"] if ch.isdigit())
+                if len(digits) >= 10:
+                    details[normalize_number(digits)] = rec
+                if "@" in rec["email"]:
+                    details[rec["email"].lower()] = rec
+            break
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return details
 
 
 # ================================================================ engine
